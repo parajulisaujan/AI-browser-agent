@@ -18,6 +18,7 @@ class RunCreate(BaseModel):
 class RunLog(BaseModel):
     message: str
     timestamp: float
+    source: Optional[str] = None
 
 
 class RunStatusResponse(BaseModel):

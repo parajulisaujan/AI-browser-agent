@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Optional
 
-from app.agent.tools import extract_text, open_url, take_screenshot
+from app.agent.tools import BrowserTools
 from app.browser.session import BrowserSession
 from app.schemas import RunStatus
 from app.services.openai_service import OpenAIService
@@ -16,33 +16,41 @@ class AgentRunner:
         self.session: Optional[BrowserSession] = None
 
     async def run(self) -> None:
-        add_log(self.run_id, "Task received")
+        add_log(self.run_id, "Task received", key="task_received", source="runner.py")
         set_status(self.run_id, RunStatus.running)
 
         try:
-            add_log(self.run_id, "Launching browser")
+            add_log(self.run_id, "Launching browser", key="launching_browser", source="runner.py")
             self.session = BrowserSession()
             await self.session.start()
 
-            add_log(self.run_id, "Opening example page")
+            add_log(self.run_id, "Opening example page", key="opening_example_page", source="runner.py")
             page = await self.session.new_page()
-            await open_url(page, "https://example.com")
+            tools = BrowserTools(run_id=self.run_id, page=page)
 
-            add_log(self.run_id, "Extracting page contents")
+            open_result = await tools.open_url("https://example.com")
+            if not open_result.success:
+                raise RuntimeError(open_result.message)
+
+            add_log(self.run_id, "Extracting page contents", key="extracting_page_contents", source="runner.py")
             title = await page.title()
-            body_text = await extract_text(page)
-            preview_text = body_text.strip().replace("\n", " ")
+            text_result = await tools.extract_text()
+            if not text_result.success or text_result.data is None:
+                raise RuntimeError(text_result.message)
 
-            add_log(self.run_id, f"Title: {title}")
-            add_log(self.run_id, f"Page text snippet: {preview_text[:240]}")
+            preview_text = text_result.data.get("text", "").strip().replace("\n", " ")
+            add_log(self.run_id, f"Title: {title}", source="runner.py")
+            add_log(self.run_id, f"Page text snippet: {preview_text[:240]}", source="runner.py")
 
             screenshot_path = self.session.screenshot_path_for(self.run_id)
-            add_log(self.run_id, "Taking screenshot")
-            await take_screenshot(page, str(screenshot_path))
-            set_screenshot_path(self.run_id, screenshot_path)
-            add_log(self.run_id, "Screenshot saved")
+            add_log(self.run_id, "Taking screenshot", key="taking_screenshot", source="runner.py")
+            screenshot_result = await tools.take_screenshot(str(screenshot_path))
+            if not screenshot_result.success:
+                raise RuntimeError(screenshot_result.message)
 
-            add_log(self.run_id, "Task completed")
+            set_screenshot_path(self.run_id, screenshot_path)
+
+            add_log(self.run_id, "Task completed", key="task_completed", source="runner.py")
             set_status(self.run_id, RunStatus.completed)
         except Exception as exc:  # noqa: BLE001
             import traceback

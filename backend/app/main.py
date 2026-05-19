@@ -15,6 +15,7 @@ from app.storage.runs import (
     get_run,
     screenshot_available,
     set_status,
+    runs,
 )
 from app.config import SCREENSHOT_DIR
 
@@ -32,8 +33,6 @@ app.add_middleware(
 
 @app.on_event("startup")
 async def startup_event() -> None:
-    # Ensure Playwright subprocesses work on Windows by setting a compatible
-    # asyncio event loop policy when available.
     try:
         import platform
         import asyncio
@@ -44,7 +43,6 @@ async def startup_event() -> None:
 
                 asyncio.set_event_loop_policy(WindowsSelectorEventLoopPolicy())
             except Exception:
-                # If the selector policy isn't available, ignore and continue
                 pass
     except Exception:
         pass
@@ -64,7 +62,7 @@ async def agent_background_task(run_id: str, task: str) -> None:
     try:
         runner = AgentRunner(run_id=run_id, task=task)
         await runner.run()
-    except Exception as exc:  # catch unexpected errors and record them
+    except Exception as exc:
         add_log(run_id, f"Agent run error: {exc}")
         set_status(run_id, RunStatus.failed)
 
@@ -73,8 +71,36 @@ async def agent_background_task(run_id: str, task: str) -> None:
 async def create_run_endpoint(run_create: RunCreate) -> Any:
     run_id = uuid.uuid4().hex
     create_run(run_id, run_create.task)
+    add_log(run_id, "Run started", key="run_started", source="main.py")
     asyncio.create_task(agent_background_task(run_id, run_create.task))
     return {"run_id": run_id}
+
+
+@app.get("/api/dev/latest-run-logs")
+def latest_run_logs() -> Any:
+    if not runs:
+        return {"run_id": None, "logs": [], "counts": {}}
+
+    # dict preserves insertion order; latest run is last key
+    latest_run_id = next(reversed(runs))
+    record = runs[latest_run_id]
+
+    raw_logs = [
+        {"message": l.message, "timestamp": l.timestamp, "source": getattr(l, "source", None)}
+        for l in record.logs
+    ]
+
+    counts: dict[str, int] = {}
+    for l in record.logs:
+        counts[l.message] = counts.get(l.message, 0) + 1
+
+    return {
+        "run_id": latest_run_id,
+        "logs": raw_logs,
+        "counts": counts,
+        "task_received_duplicates": counts.get("Task received", 0) > 1,
+        "launching_browser_duplicates": counts.get("Launching browser", 0) > 1,
+    }
 
 
 @app.get("/api/runs/{run_id}")
@@ -101,7 +127,10 @@ async def websocket_run_logs(websocket: WebSocket, run_id: str) -> None:
         await websocket.close(code=1008)
         return
 
-    for log in record.logs:
+    initial_logs = list(record.logs)
+    seen_logs = {(log.message, log.timestamp) for log in initial_logs}
+
+    for log in initial_logs:
         await websocket.send_json({"type": "log", "message": log.message, "timestamp": log.timestamp})
 
     await websocket.send_json({"type": "status", "status": record.status})
@@ -110,9 +139,33 @@ async def websocket_run_logs(websocket: WebSocket, run_id: str) -> None:
         await websocket.close()
         return
 
+    # Consume any queued logs that were added before the socket connection was fully established.
+    # These may duplicate the initial log replay, so skip any already-seen entries.
+    while True:
+        try:
+            queued_log = record.queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+
+        if (queued_log.message, queued_log.timestamp) in seen_logs:
+            continue
+
+        seen_logs.add((queued_log.message, queued_log.timestamp))
+        await websocket.send_json({"type": "log", "message": queued_log.message, "timestamp": queued_log.timestamp})
+        if queued_log.message == "Screenshot saved":
+            await websocket.send_json({"type": "screenshot"})
+        if record.status in (RunStatus.completed, RunStatus.failed):
+            await websocket.send_json({"type": "status", "status": record.status})
+            await websocket.close()
+            return
+
     try:
         while True:
             log = await record.queue.get()
+            if (log.message, log.timestamp) in seen_logs:
+                continue
+
+            seen_logs.add((log.message, log.timestamp))
             await websocket.send_json({"type": "log", "message": log.message, "timestamp": log.timestamp})
             if log.message == "Screenshot saved":
                 await websocket.send_json({"type": "screenshot"})

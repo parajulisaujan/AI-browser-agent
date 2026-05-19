@@ -13,5 +13,5 @@ class OpenAIService:
         if not self.api_key:
             return "OpenAI API key not configured. This is a demo placeholder response."
 
-        # TODO: Implement real OpenAI request flow here.
+        # TODO: Implement real OpenAI request flow.
         return "OpenAI request placeholder: LLM planning is not enabled yet."

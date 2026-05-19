@@ -18,6 +18,9 @@ export default function BrowserPreview({ screenshotUrl }: BrowserPreviewProps) {
             src={screenshotUrl}
             alt="Browser screenshot preview"
             className="h-full w-full rounded-3xl object-cover"
+            onError={() => {
+              console.error(`Failed to load screenshot from ${screenshotUrl}`)
+            }}
           />
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-center text-slate-500">

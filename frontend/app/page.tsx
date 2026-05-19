@@ -17,7 +17,9 @@ export default function Home() {
   const [logs, setLogs] = useState<string[]>([])
   const [runId, setRunId] = useState<string | null>(null)
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null)
+  const runIdRef = useRef<string | null>(null)
   const socketRef = useRef<WebSocket | null>(null)
+  const submittingRef = useRef(false)
   const [isSubmitting, setIsSubmitting] = useState(false)
 
   useEffect(() => {
@@ -30,34 +32,56 @@ export default function Home() {
     setLogs((current) => [...current, message])
   }
 
+  // seen set to avoid appending identical backend logs twice (message+timestamp)
+  const seenLogKeys = useRef<Set<string>>(new Set())
+
+  const appendLogWithKey = (message: string, timestamp?: number | null) => {
+    if (typeof timestamp === 'number') {
+      const key = `${message}::${timestamp}`
+      if (seenLogKeys.current.has(key)) return
+      seenLogKeys.current.add(key)
+    }
+    appendLog(message)
+  }
+
   const refreshScreenshot = (runIdValue: string) => {
     setScreenshotUrl(`${API_BASE}/api/runs/${runIdValue}/screenshot?ts=${Date.now()}`)
   }
 
   const handleMessage = (message: RunLogMessage) => {
     if (message.type === 'log' && message.message) {
-      appendLog(message.message)
+      appendLogWithKey(message.message, message.timestamp ?? null)
     }
 
     if (message.type === 'status' && message.status) {
       setStatus(message.status)
     }
 
-    if (message.type === 'screenshot' && runId) {
-      refreshScreenshot(runId)
+    if (message.type === 'screenshot' && runIdRef.current) {
+      refreshScreenshot(runIdRef.current)
     }
   }
 
   const connectWebSocket = (newRunId: string) => {
+    if (
+      socketRef.current &&
+      socketRef.current.readyState === WebSocket.OPEN &&
+      runIdRef.current === newRunId
+    ) {
+      return
+    }
+
     socketRef.current?.close()
     const socket = createRunWebSocket(
       newRunId,
       handleMessage,
       () => {
-        appendLog('Connected to live run updates')
+        appendLogWithKey('Connected to live run updates', Date.now())
       },
       () => {
-        appendLog('WebSocket connection closed')
+        if (status === 'running') {
+          appendLog('WebSocket connection closed')
+        }
       },
       (error) => {
         appendLog(`WebSocket error: ${error}`)
@@ -67,10 +91,11 @@ export default function Home() {
   }
 
   const handleSubmit = async () => {
-    if (!task.trim()) {
+    if (!task.trim() || isSubmitting || submittingRef.current) {
       return
     }
 
+    submittingRef.current = true
     setIsSubmitting(true)
     setLogs([])
     setStatus('running')
@@ -79,6 +104,7 @@ export default function Home() {
     try {
       const response = await startRun(task)
       const newRunId = response.run_id
+      runIdRef.current = newRunId
       setRunId(newRunId)
       appendLog(`Run started: ${newRunId}`)
       connectWebSocket(newRunId)
@@ -87,6 +113,7 @@ export default function Home() {
       appendLog(`Unable to start run: ${message}`)
       setStatus('failed')
     } finally {
+      submittingRef.current = false
       setIsSubmitting(false)
     }
   }
