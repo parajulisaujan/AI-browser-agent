@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+selenium
+webdriver-manager
+pydantic
+httpx
+pillow
