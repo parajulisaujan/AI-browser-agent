@@ -6,3 +6,4 @@ webdriver-manager
 pydantic
 httpx
 pillow
+openai
