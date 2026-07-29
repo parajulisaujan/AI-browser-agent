@@ -15,6 +15,7 @@ export default function Home() {
   const [task, setTask] = useState('Open https://example.com and extract the page title and text.')
   const [status, setStatus] = useState<RunStatus>(initialStatus)
   const [logs, setLogs] = useState<string[]>([])
+  const [finalAnswer, setFinalAnswer] = useState<string | null>(null)
   const [runId, setRunId] = useState<string | null>(null)
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null)
   const runIdRef = useRef<string | null>(null)
@@ -54,6 +55,11 @@ export default function Home() {
   const handleMessage = (message: RunLogMessage) => {
     if (message.type === 'log' && message.message) {
       appendLogWithKey(message.message, message.timestamp ?? null)
+
+      if (message.message.startsWith('Final answer:')) {
+        const answerText = message.message.replace(/^Final answer:\s*/, '').trim()
+        setFinalAnswer(answerText)
+      }
 
       if (runIdRef.current && isScreenshotLog(message.message)) {
         refreshScreenshot(runIdRef.current)
@@ -108,6 +114,7 @@ export default function Home() {
     submittingRef.current = true
     setIsSubmitting(true)
     setLogs([])
+    setFinalAnswer(null)
     setStatus('running')
     setScreenshotUrl(null)
 
@@ -144,6 +151,14 @@ export default function Home() {
             <div className="mt-6 text-sm text-slate-400">
               Enter a browser task and watch the agent execute it with live logs and a screenshot preview.
             </div>
+            {finalAnswer ? (
+              <div className="mt-6 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-4">
+                <div className="mb-2 text-sm font-semibold uppercase tracking-[0.2em] text-emerald-300">
+                  Final Answer
+                </div>
+                <p className="leading-7 text-slate-100">{finalAnswer}</p>
+              </div>
+            ) : null}
           </section>
 
           <section className="rounded-3xl border border-slate-800 bg-slate-900/90 p-6 shadow-xl shadow-slate-950/20">

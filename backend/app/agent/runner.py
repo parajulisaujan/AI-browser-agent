@@ -99,20 +99,41 @@ class AgentRunner:
                 # initial observation
                 step_observation = build_observation()
 
-                async def finalize_completion(final_answer: str) -> None:
-                    if not final_answer:
+                def format_final_answer(value: object) -> str:
+                    if isinstance(value, dict):
+                        title = value.get("title") or value.get("page_title") or ""
+                        text = value.get("text") or value.get("content") or value.get("summary") or ""
+                        if title and text:
+                            return f"Title: {title}. Text: {text}"
+                        if title:
+                            return f"Title: {title}"
+                        if text:
+                            return f"Text: {text}"
+                        return str(value)
+
+                    if isinstance(value, (list, tuple)):
+                        return "; ".join(str(item) for item in value)
+
+                    if value is None:
+                        return ""
+
+                    return str(value)
+
+                async def finalize_completion(final_answer: object) -> None:
+                    resolved_final_answer = format_final_answer(final_answer)
+                    if not resolved_final_answer:
                         title_text = self.state.get("page_title") or title if 'title' in locals() else None
                         text = self.state.get("last_extracted_text")
                         if text:
                             snippet = text.strip().replace("\n", " ")[:1000]
                             if "summarize" in self.task.lower() or any(k in self.task.lower() for k in ["what does it say", "explain"]):
-                                final_answer = f"This page explains: {snippet}"
+                                resolved_final_answer = f"This page explains: {snippet}"
                             else:
-                                final_answer = f"Title: {title_text or ''}. Text: {snippet}"
+                                resolved_final_answer = f"Title: {title_text or ''}. Text: {snippet}"
                         else:
-                            final_answer = f"Result for task: {self.task}. Page title: {title_text or 'unknown'}."
+                            resolved_final_answer = f"Result for task: {self.task}. Page title: {title_text or 'unknown'}."
 
-                    add_log(self.run_id, f"Final answer: {final_answer}", source="runner.py")
+                    add_log(self.run_id, f"Final answer: {resolved_final_answer}", source="runner.py")
 
                     screenshot_path = self.session.screenshot_path_for(self.run_id)
                     if not screenshot_path.exists():
