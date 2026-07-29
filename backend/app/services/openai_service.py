@@ -2,64 +2,55 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Optional, Dict, Any
+from typing import Dict, Any
 
-import openai
+from openai import OpenAI
 
 from app.config import OPENAI_API_KEY, OPENAI_MODEL
 
 
 class OpenAIService:
-    """Simple OpenAI wrapper that requests a single JSON action response.
+    """Wrapper to ask the model for a single JSON action response.
 
-    Methods are async and use a thread to call the blocking OpenAI client.
-    If the API key is not configured, callers should handle the None case
-    and fail gracefully.
+    The method is async and runs the blocking SDK call on a thread. If no
+    API key is configured the caller should handle the RuntimeError.
     """
 
     def __init__(self) -> None:
-        self.api_key: Optional[str] = OPENAI_API_KEY
-        self.model: str = OPENAI_MODEL
-        if self.api_key:
-            openai.api_key = self.api_key
+        self.api_key = OPENAI_API_KEY
+        self.model = OPENAI_MODEL
+        self.client = OpenAI(api_key=self.api_key) if self.api_key else None
 
     async def plan_action(self, user_task: str, observation: str, allowed_actions: Dict[str, Any], temperature: float = 0.0) -> Dict[str, Any]:
-        """Ask the model to return a single JSON object describing the next action.
-
-        The model is instructed to ONLY return valid JSON. The caller must
-        validate the returned action against `allowed_actions`.
-        Returns a parsed dict on success; raises ValueError on parse/validation errors.
-        """
-        if not self.api_key:
+        if not self.client:
             raise RuntimeError("OpenAI API key not configured")
 
         system_prompt = (
             "You are an agent planner. Respond ONLY with a single JSON object. "
-            "The JSON must contain keys: 'action' (string), 'args' (object), and 'reason' (string). "
-            "Do not include any extra text or code fences. Use only JSON."
+            "The JSON must contain keys: 'action' (string), 'args' (object), and 'reason' (string)."
         )
 
         user_prompt = (
             f"User task: {user_task}\n\nObservation:\n{observation}\n\n"
-            f"Allowed actions: {list(allowed_actions.keys())}\n\n"
-            "Return the next best action as JSON."
+            f"Allowed actions: {list(allowed_actions.keys())}\n\nReturn the next best action as JSON."
         )
 
-        def _call_openai() -> str:
-            resp = openai.ChatCompletion.create(
+        def _call() -> str:
+            resp = self.client.chat.completions.create(
                 model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
+                messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
                 temperature=temperature,
                 max_tokens=512,
             )
-            return resp.choices[0].message.content
+            if not resp.choices:
+                raise ValueError("OpenAI response contained no choices")
+            content = getattr(resp.choices[0], "message", {}).get("content") if isinstance(resp.choices[0], dict) else getattr(resp.choices[0].message, "content", None)
+            if not content:
+                raise ValueError("OpenAI response message has no content")
+            return content
 
-        content = await asyncio.to_thread(_call_openai)
+        content = await asyncio.to_thread(_call)
 
-        # Ensure we only parse JSON content
         try:
             parsed = json.loads(content)
         except Exception as exc:
@@ -68,7 +59,17 @@ class OpenAIService:
         if not isinstance(parsed, dict):
             raise ValueError("OpenAI response JSON must be an object")
 
-        if "action" not in parsed or "args" not in parsed:
-            raise ValueError("OpenAI response missing required keys 'action' or 'args'")
+        action = parsed.get("action")
+        args = parsed.get("args")
+        reason = parsed.get("reason")
+
+        if not isinstance(action, str) or not action:
+            raise ValueError(f"OpenAI response action is invalid: {action}\nRaw: {content}")
+        if not isinstance(args, dict):
+            raise ValueError(f"OpenAI response args must be an object: {args}\nRaw: {content}")
+        if not isinstance(reason, str):
+            raise ValueError(f"OpenAI response reason must be a string: {reason}\nRaw: {content}")
+        if action not in allowed_actions:
+            raise ValueError(f"OpenAI response action '{action}' is not allowed\nRaw: {content}")
 
         return parsed

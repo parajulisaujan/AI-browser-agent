@@ -6,7 +6,7 @@ This backend powers the AI Browser Agent MVP.
 
 - FastAPI REST endpoints for starting and querying runs
 - WebSocket streaming for real-time logs
-- Playwright browser automation with Chromium
+- Selenium WebDriver automation with Chrome/Chromium
 - Screenshot storage in `backend/tmp/screenshots`
 - In-memory run state storage for MVP simplicity
 - OpenAI integration placeholder
@@ -26,11 +26,8 @@ This backend powers the AI Browser Agent MVP.
    pip install -r requirements.txt
    ```
 
-3. Install Playwright browsers:
-
-   ```powershell
-   playwright install
-   ```
+3. Ensure a recent Chrome/Chromium is installed. The project uses `webdriver-manager` to
+   download a compatible ChromeDriver automatically when running the server.
 
 4. Run the server:
 
@@ -40,5 +37,5 @@ This backend powers the AI Browser Agent MVP.
 
 ## Notes
 
-- The backend reads `OPENAI_API_KEY` from `.env` if present.
-- If no API key is configured, the OpenAI service remains a placeholder.
+- The backend reads `OPENAI_API_KEY` from `.env` if present. If no API key is configured
+   the OpenAI service will run in fallback mode.

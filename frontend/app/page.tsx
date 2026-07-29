@@ -45,16 +45,26 @@ export default function Home() {
   }
 
   const refreshScreenshot = (runIdValue: string) => {
-    setScreenshotUrl(`${API_BASE}/api/runs/${runIdValue}/screenshot?ts=${Date.now()}`)
+    setScreenshotUrl(`${API_BASE}/api/runs/${runIdValue}/screenshot?t=${Date.now()}`)
   }
+
+  const isScreenshotLog = (message: string) =>
+    message.toLowerCase().includes('screenshot') || message.toLowerCase().includes('take_screenshot')
 
   const handleMessage = (message: RunLogMessage) => {
     if (message.type === 'log' && message.message) {
       appendLogWithKey(message.message, message.timestamp ?? null)
+
+      if (runIdRef.current && isScreenshotLog(message.message)) {
+        refreshScreenshot(runIdRef.current)
+      }
     }
 
     if (message.type === 'status' && message.status) {
       setStatus(message.status)
+      if (message.status === 'completed' && runIdRef.current) {
+        refreshScreenshot(runIdRef.current)
+      }
     }
 
     if (message.type === 'screenshot' && runIdRef.current) {

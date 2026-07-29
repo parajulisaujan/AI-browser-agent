@@ -14,6 +14,17 @@ class AgentRunner:
         self.task = task
         self.openai = OpenAIService()
         self.session: Optional[BrowserSession] = None
+        # Per-run agent state
+        self.state: dict = {
+            "current_url": None,
+            "page_title": None,
+            "last_extracted_text": None,
+            "completed_actions": [],
+            "action_history": [],
+        }
+        self._last_action = None
+        self._last_args = None
+        self._repeat_count = 0
 
     async def run(self) -> None:
         add_log(self.run_id, "Task received", key="task_received", source="runner.py")
@@ -32,7 +43,7 @@ class AgentRunner:
             open_result = await tools.open_url("https://example.com")
             if not open_result.success:
                 raise RuntimeError(open_result.message)
-
+                # Start on example.com
             # Gather initial observation
             title = await page.title()
             text_result = await tools.extract_text()
@@ -62,16 +73,77 @@ class AgentRunner:
                 return
 
             try:
-                step_observation = f"Title: {title}\nSnippet: {preview_text[:800]}"
+                add_log(self.run_id, "AI planning enabled", source="runner.py")
+                # initialize state from initial page
+                self.state["current_url"] = "https://example.com"
+                self.state["page_title"] = title
+                if preview_text:
+                    self.state["last_extracted_text"] = preview_text
+                    self.state["completed_actions"].append("extract_text")
+                    self.state["action_history"].append({"action": "extract_text", "args": {}})
+
+                def build_observation():
+                    parts = [f"User task: {self.task}"]
+                    if self.state.get("current_url"):
+                        parts.append(f"Current URL: {self.state['current_url']}")
+                    if self.state.get("page_title"):
+                        parts.append(f"Page title: {self.state['page_title']}")
+                    parts.append(f"Completed actions: {self.state.get('completed_actions', [])}")
+                    last_text = self.state.get("last_extracted_text")
+                    parts.append(f"Latest extracted text snippet: {last_text[:800] if last_text else ''}")
+                    parts.append(f"Screenshot present: {bool(self.session and self.session.screenshot_path_for(self.run_id))}")
+                    parts.append("When summarizing, if text is available, return a 'complete' action with final_answer."
+                                 " Do not repeat 'extract_text' if text already exists.")
+                    return "\n".join(parts)
+
+                # initial observation
+                step_observation = build_observation()
+
+                async def finalize_completion(final_answer: str) -> None:
+                    if not final_answer:
+                        title_text = self.state.get("page_title") or title if 'title' in locals() else None
+                        text = self.state.get("last_extracted_text")
+                        if text:
+                            snippet = text.strip().replace("\n", " ")[:1000]
+                            if "summarize" in self.task.lower() or any(k in self.task.lower() for k in ["what does it say", "explain"]):
+                                final_answer = f"This page explains: {snippet}"
+                            else:
+                                final_answer = f"Title: {title_text or ''}. Text: {snippet}"
+                        else:
+                            final_answer = f"Result for task: {self.task}. Page title: {title_text or 'unknown'}."
+
+                    add_log(self.run_id, f"Final answer: {final_answer}", source="runner.py")
+
+                    screenshot_path = self.session.screenshot_path_for(self.run_id)
+                    if not screenshot_path.exists():
+                        add_log(self.run_id, "Taking screenshot", key="taking_screenshot", source="runner.py")
+                        ss_res = await tools.take_screenshot(str(screenshot_path))
+                        if ss_res.success:
+                            set_screenshot_path(self.run_id, screenshot_path)
+                        else:
+                            add_log(self.run_id, f"take_screenshot failed: {ss_res.message}", source="runner.py")
+
+                    add_log(self.run_id, "Task completed", key="task_completed", source="runner.py")
+                    set_status(self.run_id, RunStatus.completed)
+
                 for step in range(max_steps):
                     try:
+                        add_log(self.run_id, f"AI planning step {step + 1}", source="runner.py")
                         plan = await self.openai.plan_action(self.task, step_observation, allowed_actions)
-                    except RuntimeError:
-                        # API key missing — fall back to simple scripted behavior
+                    except RuntimeError as e:
+                        # API key missing — log it clearly and fall back
+                        add_log(self.run_id, f"OpenAI API not configured: {e}", source="runner.py")
+                        add_log(self.run_id, "Using fallback demo flow.", source="runner.py")
                         plan = None
                         break
-                    except Exception as exc:  # parse/validation error from OpenAI
-                        add_log(self.run_id, f"LLM planning error: {exc}", source="runner.py")
+                    except ValueError as e:
+                        # JSON parse, validation, or action validation error
+                        add_log(self.run_id, f"OpenAI response error: {e}", source="runner.py")
+                        plan = None
+                        break
+                    except Exception as exc:  # Other SDK or network errors
+                        add_log(self.run_id, f"OpenAI planning error: {type(exc).__name__}: {exc}", source="runner.py")
+                        plan = None
                         break
 
                     if not plan:
@@ -81,14 +153,38 @@ class AgentRunner:
                     args = plan.get("args", {})
                     reason = plan.get("reason", "")
 
-                    add_log(self.run_id, f"Planner chose action: {action} ({reason})", source="runner.py")
+                    # Anti-repeat guard: detect same action+args repeatedly
+                    if action == self._last_action and args == (self._last_args or {}):
+                        self._repeat_count += 1
+                    else:
+                        self._repeat_count = 0
+                    self._last_action = action
+                    self._last_args = args
+
+                    add_log(self.run_id, f"Selected action: {action}", source="runner.py")
+                    add_log(self.run_id, f"Reason: {reason}", source="runner.py")
+
+                    # If the planner is stuck repeating the same action and we already have text, force completion
+                    if self._repeat_count >= 2:
+                        if self.state.get("last_extracted_text"):
+                            add_log(self.run_id, f"Planner repeated action {action} {self._repeat_count} times; forcing completion.", source="runner.py")
+                            final = self.state["last_extracted_text"][:2000]
+                            await finalize_completion(final)
+                            return
+                        else:
+                            add_log(self.run_id, f"Planner repeated action {action} {self._repeat_count} times with no extracted text; failing.", source="runner.py")
+                            set_status(self.run_id, RunStatus.failed)
+                            return
 
                     if action == "complete":
-                        final = args.get("final_answer", "")
-                        add_log(self.run_id, f"Final answer: {final}", source="runner.py")
-                        set_status(self.run_id, RunStatus.completed)
-                        set_screenshot_path(self.run_id, self.session.screenshot_path_for(self.run_id))
-                        return
+                        try:
+                            final = args.get("final_answer", "") if isinstance(args, dict) else ""
+                            await finalize_completion(final)
+                            return
+                        except Exception as e:
+                            add_log(self.run_id, f"Complete action error: {type(e).__name__}: {e}", source="runner.py")
+                            set_status(self.run_id, RunStatus.failed)
+                            return
 
                     if action not in allowed_actions:
                         add_log(self.run_id, f"Rejected action from planner: {action}", source="runner.py")
@@ -101,21 +197,44 @@ class AgentRunner:
                             add_log(self.run_id, "open_url missing 'url' arg", source="runner.py")
                             break
                         res = await tools.open_url(url)
+                        add_log(self.run_id, f"Tool result: {res.message}", source="runner.py")
                         if not res.success:
-                            add_log(self.run_id, f"open_url failed: {res.message}", source="runner.py")
                             break
+                        # update state
+                        self.state["current_url"] = url
+                        self.state["page_title"] = await page.title()
+                        self.state["action_history"].append({"action": "open_url", "args": {"url": url}})
+                        if "open_url" not in self.state["completed_actions"]:
+                            self.state["completed_actions"].append("open_url")
 
                     elif action == "extract_text":
                         res = await tools.extract_text()
                         if res.success and res.data:
                             text = res.data.get("text", "")
-                            step_observation = f"Extracted text snippet: {text[:800]}"
+                            # save into agent memory
+                            self.state["last_extracted_text"] = text
+                            self.state["page_title"] = await page.title()
+                            self.state["action_history"].append({"action": "extract_text", "args": {}})
+                            if "extract_text" not in self.state["completed_actions"]:
+                                self.state["completed_actions"].append("extract_text")
+                            step_observation = build_observation()
+                            add_log(self.run_id, "Tool result: Extracted page text", source="runner.py")
+                            add_log(self.run_id, f"Title: {self.state['page_title']}", source="runner.py")
+                            add_log(self.run_id, f"Page text snippet: {text[:240]}", source="runner.py")
+                            # Task-specific rule: if task asks to summarize/extraction, complete now
+                            summary_keywords = ["summarize", "explain", "what does it say", "extract title", "extract the page title", "extract the page text"]
+                            if any(k in self.task.lower() for k in summary_keywords):
+                                add_log(self.run_id, "Planner heuristic: task requests summary/extraction and text is available; completing.", source="runner.py")
+                                final = text[:2000]
+                                await finalize_completion(final)
+                                return
 
                     elif action == "take_screenshot":
                         path = self.session.screenshot_path_for(self.run_id)
                         res = await tools.take_screenshot(str(path))
                         if res.success:
                             set_screenshot_path(self.run_id, path)
+                            add_log(self.run_id, "Tool result: Screenshot saved", source="runner.py")
 
                     elif action == "scroll_page":
                         direction = args.get("direction", "down")
@@ -125,7 +244,9 @@ class AgentRunner:
                             # update observation after scroll
                             t = await tools.extract_text()
                             if t.success and t.data:
-                                step_observation = f"After scroll snippet: {t.data.get('text','')[:800]}"
+                                self.state["last_extracted_text"] = t.data.get('text','')
+                                step_observation = build_observation()
+                            add_log(self.run_id, f"Tool result: Scrolled {direction}", source="runner.py")
 
                 # If LLM not used or loop ended without completion, perform a conservative default run
                 add_log(self.run_id, "Taking screenshot", key="taking_screenshot", source="runner.py")

@@ -103,6 +103,26 @@ def latest_run_logs() -> Any:
     }
 
 
+@app.get("/api/dev/openai-config-check")
+def openai_config_check() -> Any:
+    from app.config import OPENAI_API_KEY, OPENAI_MODEL
+    
+    has_key = bool(OPENAI_API_KEY and OPENAI_API_KEY.strip() and not OPENAI_API_KEY.startswith("PASTE"))
+    openai_available = False
+    try:
+        import openai
+        openai_available = True
+    except ImportError:
+        pass
+    
+    return {
+        "has_api_key": has_key,
+        "model": OPENAI_MODEL,
+        "openai_package_available": openai_available,
+        "message": "OpenAI integration is ready" if has_key else "OpenAI API key not configured; fallback mode will be used",
+    }
+
+
 @app.get("/api/runs/{run_id}")
 async def read_run(run_id: str) -> RunStatusResponse:
     record = get_run(run_id)
@@ -130,8 +150,13 @@ async def websocket_run_logs(websocket: WebSocket, run_id: str) -> None:
     initial_logs = list(record.logs)
     seen_logs = {(log.message, log.timestamp) for log in initial_logs}
 
+    def log_contains_screenshot(log_message: str) -> bool:
+        return "screenshot" in log_message.lower()
+
     for log in initial_logs:
         await websocket.send_json({"type": "log", "message": log.message, "timestamp": log.timestamp})
+        if log_contains_screenshot(log.message):
+            await websocket.send_json({"type": "screenshot"})
 
     await websocket.send_json({"type": "status", "status": record.status})
 
@@ -152,7 +177,7 @@ async def websocket_run_logs(websocket: WebSocket, run_id: str) -> None:
 
         seen_logs.add((queued_log.message, queued_log.timestamp))
         await websocket.send_json({"type": "log", "message": queued_log.message, "timestamp": queued_log.timestamp})
-        if queued_log.message == "Screenshot saved":
+        if log_contains_screenshot(queued_log.message):
             await websocket.send_json({"type": "screenshot"})
         if record.status in (RunStatus.completed, RunStatus.failed):
             await websocket.send_json({"type": "status", "status": record.status})
@@ -167,7 +192,7 @@ async def websocket_run_logs(websocket: WebSocket, run_id: str) -> None:
 
             seen_logs.add((log.message, log.timestamp))
             await websocket.send_json({"type": "log", "message": log.message, "timestamp": log.timestamp})
-            if log.message == "Screenshot saved":
+            if log_contains_screenshot(log.message):
                 await websocket.send_json({"type": "screenshot"})
             if record.status in (RunStatus.completed, RunStatus.failed):
                 await websocket.send_json({"type": "status", "status": record.status})

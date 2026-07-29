@@ -6,7 +6,7 @@ from app.config import SCREENSHOT_DIR
 
 
 class SyncPageProxy:
-    """Wraps a Selenium WebDriver to provide async-friendly page methods."""
+    """Async-friendly wrapper around a Selenium WebDriver."""
 
     def __init__(self, driver: Any) -> None:
         self._driver = driver
@@ -61,9 +61,7 @@ class SyncPageProxy:
 
 
 class BrowserSession:
-    """Browser session using Selenium WebDriver (Chrome/Chromium headless).
-    Selenium has better subprocess support on Windows compared to Playwright.
-    """
+    """Browser session using Selenium WebDriver (headless Chrome)."""
 
     def __init__(self) -> None:
         self._driver = None
