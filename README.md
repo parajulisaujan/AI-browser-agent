@@ -75,17 +75,20 @@ Important:
 
 ## Screenshots
 
-The following screenshots are intended for the documentation. The image files live in [docs/images](docs/images).
-
+### Main UI
 ![Main UI](docs/images/main-ui.png)
 
+### Final Answer Card
 ![Final Answer Card](docs/images/final-answer-card.png)
 
+### Human Approval Mode
 ![Human Approval Mode](docs/images/approval-card.png)
 
+### Browser Screenshot Preview
 ![Browser Screenshot Preview](docs/images/screenshot-preview.png)
 
-> Placeholder images have been linked for the documentation. If the frontend is running locally, you can replace these files with real captures from the UI.
+### Example Tasks
+![Example Tasks](docs/images/tasks.png)
 
 ## Example Tasks
 
