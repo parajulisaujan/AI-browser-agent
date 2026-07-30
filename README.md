@@ -73,6 +73,20 @@ Important:
 - Do not commit your .env file.
 - Keep your API key private.
 
+## Screenshots
+
+The following screenshots are intended for the documentation. The image files live in [docs/images](docs/images).
+
+![Main UI](docs/images/main-ui.png)
+
+![Final Answer Card](docs/images/final-answer-card.png)
+
+![Human Approval Mode](docs/images/approval-card.png)
+
+![Browser Screenshot Preview](docs/images/screenshot-preview.png)
+
+> Placeholder images have been linked for the documentation. If the frontend is running locally, you can replace these files with real captures from the UI.
+
 ## Example Tasks
 
 Try these tasks in the UI:
