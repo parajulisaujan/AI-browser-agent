@@ -7,13 +7,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from app.agent.runner import AgentRunner
-from app.schemas import RunCreate, RunStatus, RunStatusResponse
+from app.schemas import PendingApprovalResponse, RunCreate, RunStatus, RunStatusResponse
 from app.storage.runs import (
     RunRecord,
     add_log,
     create_run,
+    get_pending_approval,
     get_run,
     screenshot_available,
+    set_pending_approval,
     set_status,
     runs,
 )
@@ -60,7 +62,12 @@ def get_run_response(record: RunRecord) -> RunStatusResponse:
 
 async def agent_background_task(run_id: str, task: str) -> None:
     try:
-        runner = AgentRunner(run_id=run_id, task=task)
+        record = get_run(run_id)
+        if record is not None:
+            record.agent_runner = AgentRunner(run_id=run_id, task=task)
+            runner = record.agent_runner
+        else:
+            runner = AgentRunner(run_id=run_id, task=task)
         await runner.run()
     except Exception as exc:
         add_log(run_id, f"Agent run error: {exc}")
@@ -101,6 +108,54 @@ def latest_run_logs() -> Any:
         "task_received_duplicates": counts.get("Task received", 0) > 1,
         "launching_browser_duplicates": counts.get("Launching browser", 0) > 1,
     }
+
+
+@app.get("/api/runs/{run_id}/pending-approval")
+async def get_pending_approval_endpoint(run_id: str) -> PendingApprovalResponse:
+    approval = get_pending_approval(run_id)
+    if approval is None:
+        return PendingApprovalResponse(has_pending_approval=False)
+    return PendingApprovalResponse(
+        has_pending_approval=True,
+        action=approval.action,
+        args=approval.args,
+        reason=approval.reason,
+    )
+
+
+@app.post("/api/runs/{run_id}/approve")
+async def approve_pending_action(run_id: str) -> Any:
+    record = get_run(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    approval = get_pending_approval(run_id)
+    if approval is None:
+        return {"status": "ok", "message": "No pending approval"}
+
+    add_log(run_id, f"User approved: {approval.action}", source="main.py")
+    set_pending_approval(run_id, None)
+    if record.agent_runner is not None:
+        await record.agent_runner.resume_after_approval(True)
+    return {"status": "approved", "action": approval.action, "args": approval.args}
+
+
+@app.post("/api/runs/{run_id}/reject")
+async def reject_pending_action(run_id: str) -> Any:
+    record = get_run(run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    approval = get_pending_approval(run_id)
+    if approval is None:
+        return {"status": "ok", "message": "No pending approval"}
+
+    add_log(run_id, f"User rejected: {approval.action}", source="main.py")
+    set_pending_approval(run_id, None)
+    if record.agent_runner is not None:
+        await record.agent_runner.resume_after_approval(False)
+    set_status(run_id, RunStatus.completed)
+    return {"status": "rejected", "action": approval.action}
 
 
 @app.get("/api/dev/openai-config-check")

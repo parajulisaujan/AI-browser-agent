@@ -18,6 +18,8 @@ export default function Home() {
   const [finalAnswer, setFinalAnswer] = useState<string | null>(null)
   const [runId, setRunId] = useState<string | null>(null)
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null)
+  const [pendingApproval, setPendingApproval] = useState<{ action: string; args: Record<string, unknown>; reason?: string } | null>(null)
+  const [approvalBusy, setApprovalBusy] = useState(false)
   const runIdRef = useRef<string | null>(null)
   const socketRef = useRef<WebSocket | null>(null)
   const submittingRef = useRef(false)
@@ -106,6 +108,58 @@ export default function Home() {
     socketRef.current = socket
   }
 
+  const fetchPendingApproval = async (currentRunId: string | null) => {
+    if (!currentRunId) return
+    try {
+      const response = await fetch(`${API_BASE}/api/runs/${currentRunId}/pending-approval`)
+      if (!response.ok) return
+      const data = await response.json()
+      if (data.has_pending_approval) {
+        setPendingApproval({
+          action: data.action,
+          args: data.args ?? {},
+          reason: data.reason ?? '',
+        })
+      } else {
+        setPendingApproval(null)
+      }
+    } catch {
+      // ignore polling errors
+    }
+  }
+
+  useEffect(() => {
+    if (!runIdRef.current) return
+    const interval = setInterval(() => {
+      fetchPendingApproval(runIdRef.current)
+    }, 1000)
+    return () => clearInterval(interval)
+  }, [runId])
+
+  const handleApprovalAction = async (action: 'approve' | 'reject') => {
+    if (!runIdRef.current || approvalBusy) return
+    setApprovalBusy(true)
+    try {
+      const response = await fetch(`${API_BASE}/api/runs/${runIdRef.current}/${action}`, {
+        method: 'POST',
+      })
+      if (!response.ok) {
+        throw new Error(`Request failed: ${response.status}`)
+      }
+      await fetchPendingApproval(runIdRef.current)
+      if (action === 'approve') {
+        appendLog(`Approval action ${action} sent for ${pendingApproval?.action ?? 'pending tool'}`)
+      } else {
+        appendLog(`Approval action rejected for ${pendingApproval?.action ?? 'pending tool'}`)
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      appendLog(`Approval request failed: ${message}`)
+    } finally {
+      setApprovalBusy(false)
+    }
+  }
+
   const handleSubmit = async () => {
     if (!task.trim() || isSubmitting || submittingRef.current) {
       return
@@ -115,6 +169,7 @@ export default function Home() {
     setIsSubmitting(true)
     setLogs([])
     setFinalAnswer(null)
+    setPendingApproval(null)
     setStatus('running')
     setScreenshotUrl(null)
 
@@ -151,6 +206,35 @@ export default function Home() {
             <div className="mt-6 text-sm text-slate-400">
               Enter a browser task and watch the agent execute it with live logs and a screenshot preview.
             </div>
+            {pendingApproval ? (
+              <div className="mt-6 rounded-2xl border border-amber-500/20 bg-amber-500/10 p-4">
+                <div className="mb-2 text-sm font-semibold uppercase tracking-[0.2em] text-amber-300">
+                  Human Approval Required
+                </div>
+                <p className="font-medium text-slate-100">Action: {pendingApproval.action}</p>
+                <p className="mt-2 text-sm text-slate-300">Reason: {pendingApproval.reason || 'No reason provided.'}</p>
+                <div className="mt-3 rounded-xl bg-slate-950/70 p-3 text-sm text-slate-300">
+                  <div>Selector: {String((pendingApproval.args?.selector as string | undefined) ?? '-')}</div>
+                  <div>Text: {String((pendingApproval.args?.text as string | undefined) ?? '-')}</div>
+                </div>
+                <div className="mt-4 flex gap-3">
+                  <button
+                    onClick={() => handleApprovalAction('approve')}
+                    disabled={approvalBusy}
+                    className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-60"
+                  >
+                    Approve
+                  </button>
+                  <button
+                    onClick={() => handleApprovalAction('reject')}
+                    disabled={approvalBusy}
+                    className="rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-rose-500 disabled:opacity-60"
+                  >
+                    Reject
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {finalAnswer ? (
               <div className="mt-6 rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-4">
                 <div className="mb-2 text-sm font-semibold uppercase tracking-[0.2em] text-emerald-300">

@@ -27,12 +27,20 @@ class OpenAIService:
 
         system_prompt = (
             "You are an agent planner. Respond ONLY with a single JSON object. "
-            "The JSON must contain keys: 'action' (string), 'args' (object), and 'reason' (string)."
+            "The JSON must contain keys: 'action' (string), 'args' (object), and 'reason' (string). "
+            "Only choose 'click_element' when the user explicitly asks to click, tap, press, open a link, follow a link, or select something. "
+            "Only choose 'type_text' when the user explicitly asks to type, enter, fill, input, search, or write text. "
+            "If the task is to extract or summarize page content, choose 'complete' after the text has been gathered. "
+            "Do not infer a click or type action from visible text like 'Learn more'."
         )
 
         user_prompt = (
             f"User task: {user_task}\n\nObservation:\n{observation}\n\n"
-            f"Allowed actions: {list(allowed_actions.keys())}\n\nReturn the next best action as JSON."
+            f"Allowed actions: {list(allowed_actions.keys())}\n\n"
+            "If the task explicitly asks to click something, inspect the extracted page text and choose a simple selector such as 'a' or a CSS selector that appears relevant. "
+            "Then return a 'click_element' action that will go through human approval. "
+            "If the task is only to extract or summarize content, return 'complete'. "
+            "Return the next best action as JSON."
         )
 
         def _call() -> str:

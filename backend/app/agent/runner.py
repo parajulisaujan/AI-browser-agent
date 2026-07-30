@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 from typing import Optional
 
@@ -5,7 +6,13 @@ from app.agent.tools import BrowserTools
 from app.browser.session import BrowserSession
 from app.schemas import RunStatus
 from app.services.openai_service import OpenAIService
-from app.storage.runs import add_log, set_screenshot_path, set_status
+from app.storage.runs import add_log, get_pending_approval, set_pending_approval, set_screenshot_path, set_status
+
+
+def _normalize_selector(selector: object) -> str:
+    if isinstance(selector, str):
+        return selector
+    return ""
 
 
 class AgentRunner:
@@ -25,6 +32,90 @@ class AgentRunner:
         self._last_action = None
         self._last_args = None
         self._repeat_count = 0
+        self.page = None
+        self.tools = None
+        self._approval_event = asyncio.Event()
+        self._pending_action_request: Optional[dict] = None
+        self._approval_decision: Optional[bool] = None
+
+    async def resume_after_approval(self, approved: bool) -> None:
+        self._approval_decision = approved
+        self._approval_event.set()
+
+    def _task_lower(self) -> str:
+        return self.task.lower()
+
+    def _user_requested_click(self) -> bool:
+        task = self._task_lower()
+        return any(term in task for term in ["click", "tap", "press", "open link", "follow link", "open the link", "follow the link", "select"])
+
+    def _user_requested_type(self) -> bool:
+        task = self._task_lower()
+        return any(term in task for term in ["type", "enter", "fill", "input", "search", "write"])
+
+    def _should_complete_after_extract(self) -> bool:
+        task = self._task_lower()
+        summary_keywords = [
+            "summarize",
+            "explain",
+            "what does it say",
+            "extract the page title",
+            "extract title",
+            "extract the page text",
+            "extract text",
+            "extract the page title and text",
+            "get the title",
+            "get the text",
+        ]
+        return any(keyword in task for keyword in summary_keywords)
+
+    def _approved_action_already_done(self, action: str, selector: str) -> bool:
+        for entry in self.state.get("action_history", []):
+            if entry.get("action") != action:
+                continue
+            entry_args = entry.get("args", {}) or {}
+            if action == "click_element" and _normalize_selector(entry_args.get("selector")) == selector:
+                return True
+            if action == "type_text" and _normalize_selector(entry_args.get("selector")) == selector:
+                return True
+        return False
+
+    async def _execute_approved_action(self, action: str, args: dict, tools, page) -> bool:
+        if action == "click_element":
+            selector = _normalize_selector(args.get("selector"))
+            if not selector:
+                add_log(self.run_id, "Approved click action missing selector; skipping.", source="runner.py")
+                return False
+            if self._approved_action_already_done(action, selector):
+                add_log(self.run_id, f"Approved action already executed for selector {selector}; completing.", source="runner.py")
+                return False
+            add_log(self.run_id, f"Executing approved action: {action}", source="runner.py")
+            res = await tools.click_element(selector)
+            add_log(self.run_id, f"click_element: Clicked selector {selector}", source="runner.py")
+            self.state["action_history"].append({"action": action, "args": {"selector": selector}})
+            self.state["completed_actions"].append(action)
+            if not res.success:
+                add_log(self.run_id, f"click_element failed: {res.message}", source="runner.py")
+                return False
+            return True
+
+        if action == "type_text":
+            selector = _normalize_selector(args.get("selector"))
+            text = str(args.get("text", ""))
+            if self._approved_action_already_done(action, selector):
+                add_log(self.run_id, f"Approved action already executed for selector {selector}; completing.", source="runner.py")
+                return False
+            add_log(self.run_id, f"Executing approved action: {action}", source="runner.py")
+            res = await tools.type_text(selector, text)
+            add_log(self.run_id, f"type_text: Typed into selector {selector}", source="runner.py")
+            self.state["action_history"].append({"action": action, "args": {"selector": selector, "text": text}})
+            self.state["completed_actions"].append(action)
+            if not res.success:
+                add_log(self.run_id, f"type_text failed: {res.message}", source="runner.py")
+                return False
+            return True
+
+        return False
 
     async def run(self) -> None:
         add_log(self.run_id, "Task received", key="task_received", source="runner.py")
@@ -37,7 +128,9 @@ class AgentRunner:
 
             add_log(self.run_id, "Opening initial page", key="opening_example_page", source="runner.py")
             page = await self.session.new_page()
+            self.page = page
             tools = BrowserTools(run_id=self.run_id, page=page)
+            self.tools = tools
 
             # Start by opening example.com as a neutral starting point
             open_result = await tools.open_url("https://example.com")
@@ -62,11 +155,13 @@ class AgentRunner:
                 "extract_text": "Extract text from the current page (args: {})",
                 "take_screenshot": "Take a screenshot (args: {\"path\": string})",
                 "scroll_page": "Scroll the page (args: {\"direction\": \"up\"|\"down\", \"amount\": int})",
+                "click_element": "Click a UI element (args: {\"selector\": string})",
+                "type_text": "Type text into a UI input (args: {\"selector\": string, \"text\": string})",
                 "complete": "Finish with a final answer (args: {\"final_answer\": string})",
             }
 
             # Basic safety: do not attempt sensitive operations
-            forbidden_keywords = ["login", "password", "credit", "payment", "checkout", "apply", "submit"]
+            forbidden_keywords = ["login", "password", "credit", "payment", "checkout", "buy", "apply", "submit", "send message", "email", "upload file"]
             if any(k in self.task.lower() for k in forbidden_keywords):
                 add_log(self.run_id, "Human approval mode is not implemented yet for this action.", source="runner.py")
                 set_status(self.run_id, RunStatus.failed)
@@ -92,8 +187,9 @@ class AgentRunner:
                     last_text = self.state.get("last_extracted_text")
                     parts.append(f"Latest extracted text snippet: {last_text[:800] if last_text else ''}")
                     parts.append(f"Screenshot present: {bool(self.session and self.session.screenshot_path_for(self.run_id))}")
-                    parts.append("When summarizing, if text is available, return a 'complete' action with final_answer."
-                                 " Do not repeat 'extract_text' if text already exists.")
+                    parts.append("If the task asks to click or interact with a UI element, do not complete after extract_text."
+                                 " Use the extracted text to identify the target, then choose click_element or type_text."
+                                 " The runner will pause for human approval before executing the interaction.")
                     return "\n".join(parts)
 
                 # initial observation
@@ -182,6 +278,24 @@ class AgentRunner:
                     self._last_action = action
                     self._last_args = args
 
+                    if action == "click_element" and not self._user_requested_click():
+                        add_log(self.run_id, "No explicit click intent in the user task; completing after extraction instead.", source="runner.py")
+                        action = "complete"
+                        args = {"final_answer": self.state.get("last_extracted_text") or self.state.get("page_title") or ""}
+                        reason = "The task did not explicitly ask to click."
+
+                    if action == "type_text" and not self._user_requested_type():
+                        add_log(self.run_id, "No explicit typing intent in the user task; completing after extraction instead.", source="runner.py")
+                        action = "complete"
+                        args = {"final_answer": self.state.get("last_extracted_text") or self.state.get("page_title") or ""}
+                        reason = "The task did not explicitly ask to type text."
+
+                    if action == "complete" and self._user_requested_click() and self.state.get("last_extracted_text") and "learn more" in self.state.get("last_extracted_text", "").lower():
+                        add_log(self.run_id, "Planner heuristic: explicit click task detected; routing to approval-gated click_element.", source="runner.py")
+                        action = "click_element"
+                        args = {"selector": "a"}
+                        reason = "The user explicitly asked to click the Learn more link."
+
                     add_log(self.run_id, f"Selected action: {action}", source="runner.py")
                     add_log(self.run_id, f"Reason: {reason}", source="runner.py")
 
@@ -198,14 +312,54 @@ class AgentRunner:
                             return
 
                     if action == "complete":
-                        try:
-                            final = args.get("final_answer", "") if isinstance(args, dict) else ""
-                            await finalize_completion(final)
+                        if self._user_requested_click() and self.state.get("last_extracted_text") and "learn more" in self.state.get("last_extracted_text", "").lower():
+                            add_log(self.run_id, "Planner heuristic: explicit click task detected; routing to approval-gated click_element.", source="runner.py")
+                            action = "click_element"
+                            args = {"selector": "a"}
+                            reason = "The user explicitly asked to click the Learn more link."
+                            add_log(self.run_id, f"Selected action: {action}", source="runner.py")
+                            add_log(self.run_id, f"Reason: {reason}", source="runner.py")
+                        else:
+                            try:
+                                final = args.get("final_answer", "") if isinstance(args, dict) else ""
+                                await finalize_completion(final)
+                                return
+                            except Exception as e:
+                                add_log(self.run_id, f"Complete action error: {type(e).__name__}: {e}", source="runner.py")
+                                set_status(self.run_id, RunStatus.failed)
+                                return
+
+                    if action in {"click_element", "type_text"}:
+                        selector = args.get("selector", "") if isinstance(args, dict) else ""
+                        text = args.get("text", "") if isinstance(args, dict) else ""
+                        reason = args.get("reason") if isinstance(args, dict) else None
+                        if reason is None:
+                            reason = f"Human approval required before {action}"
+                        self._pending_action_request = {"action": action, "args": {"selector": selector, "text": text}, "reason": reason}
+                        add_log(self.run_id, f"Approval required: {action}", source="runner.py")
+                        set_pending_approval(self.run_id, action, self._pending_action_request["args"], reason)
+                        self._approval_decision = None
+                        self._approval_event.clear()
+                        await self._approval_event.wait()
+                        if self._approval_decision is not True:
+                            add_log(self.run_id, f"User rejected: {action}", source="runner.py")
+                            set_pending_approval(self.run_id, None)
+                            set_status(self.run_id, RunStatus.completed)
                             return
-                        except Exception as e:
-                            add_log(self.run_id, f"Complete action error: {type(e).__name__}: {e}", source="runner.py")
-                            set_status(self.run_id, RunStatus.failed)
+                        set_pending_approval(self.run_id, None)
+                        action_executed = await self._execute_approved_action(action, self._pending_action_request["args"], tools, page)
+                        if action_executed:
+                            self.state["page_title"] = await page.title()
+                            step_observation = build_observation()
+                            add_log(self.run_id, "Taking screenshot", key="taking_screenshot", source="runner.py")
+                            screenshot_path = self.session.screenshot_path_for(self.run_id)
+                            screenshot_result = await tools.take_screenshot(str(screenshot_path))
+                            if screenshot_result.success:
+                                set_screenshot_path(self.run_id, screenshot_path)
+                                add_log(self.run_id, "take_screenshot: Screenshot saved", source="runner.py")
+                            await finalize_completion(self.state.get("last_extracted_text") or self.state.get("page_title") or self.task)
                             return
+                        continue
 
                     if action not in allowed_actions:
                         add_log(self.run_id, f"Rejected action from planner: {action}", source="runner.py")
@@ -243,8 +397,7 @@ class AgentRunner:
                             add_log(self.run_id, f"Title: {self.state['page_title']}", source="runner.py")
                             add_log(self.run_id, f"Page text snippet: {text[:240]}", source="runner.py")
                             # Task-specific rule: if task asks to summarize/extraction, complete now
-                            summary_keywords = ["summarize", "explain", "what does it say", "extract title", "extract the page title", "extract the page text"]
-                            if any(k in self.task.lower() for k in summary_keywords):
+                            if self._should_complete_after_extract():
                                 add_log(self.run_id, "Planner heuristic: task requests summary/extraction and text is available; completing.", source="runner.py")
                                 final = text[:2000]
                                 await finalize_completion(final)
@@ -268,6 +421,10 @@ class AgentRunner:
                                 self.state["last_extracted_text"] = t.data.get('text','')
                                 step_observation = build_observation()
                             add_log(self.run_id, f"Tool result: Scrolled {direction}", source="runner.py")
+
+                if get_pending_approval(self.run_id) is not None:
+                    add_log(self.run_id, "Waiting for human approval to continue.", source="runner.py")
+                    return
 
                 # If LLM not used or loop ended without completion, perform a conservative default run
                 add_log(self.run_id, "Taking screenshot", key="taking_screenshot", source="runner.py")

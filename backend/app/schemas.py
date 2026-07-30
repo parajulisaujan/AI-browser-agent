@@ -27,6 +27,13 @@ class RunStatusResponse(BaseModel):
     screenshot_available: bool
 
 
+class PendingApprovalResponse(BaseModel):
+    has_pending_approval: bool
+    action: Optional[str] = None
+    args: Optional[dict] = None
+    reason: Optional[str] = None
+
+
 class RunInfo(BaseModel):
     run_id: str
     task: str
